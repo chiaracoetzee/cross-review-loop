@@ -673,6 +673,93 @@ class Round3RegressionTests(unittest.TestCase):
                 clean_run(cfg, "r-multi", adapter_lookup=adapters.__getitem__)
             self.assertTrue((real_outside / "keep.txt").exists(), "clean_run must never follow symlinked state dir")
 
+    def test_substitute_active_reviewer_joins_mid_run_and_keeps_warm_peer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _make_git_repo(root / "repo")
+            cfg = _make_cfg(
+                root / "state",
+                reviewers=(
+                    ReviewerConfig("astra", "codex", "m1", "gpt", "openai"),
+                    ReviewerConfig("sol", "codex", "m2", "gpt", "openai", extra=True),
+                    ReviewerConfig("sonnet", "claude", "m3", "claude", "anthropic", extra=True),
+                ),
+                policy=PolicyConfig(min_families=1),
+            )
+            clock = FakeClock()
+            astra_reqs = []
+            sonnet_reqs = []
+
+            def astra_fn(req):
+                astra_reqs.append((req.round_num, req.session_id))
+                if req.round_num == 1:
+                    return TurnResult(session_id="s-astra-1", reply=_reply(findings=[_finding("a-1", "Astra Bug")]))
+                return TurnResult(
+                    session_id="s-astra-2",
+                    reply=_reply(responses=[
+                        {"ledger_id": by_key["a-1"], "verdict": "fix_ok", "argument": "verified"},
+                        {"ledger_id": by_key["s-1"], "verdict": "fix_ok", "argument": "verified"},
+                    ]),
+                )
+
+            def sol_fn(req):
+                return TurnResult(
+                    session_id="s-sol-1",
+                    reply=_reply(findings=[_finding("s-1", "Sol Bug"), _finding("s-2", "Dup of a-1")]),
+                )
+
+            def sonnet_fn(req):
+                sonnet_reqs.append((req.round_num, req.session_id, req.prompt))
+                return TurnResult(
+                    session_id="s-sonnet-2",
+                    reply=_reply(responses=[{"ledger_id": by_key["a-1"], "verdict": "fix_ok", "argument": "verified"}]),
+                )
+
+            adapters = {
+                "codex": FakeAdapter("codex", lambda req: sol_fn(req) if req.reviewer.name == "sol" else astra_fn(req)),
+                "claude": FakeAdapter("claude", sonnet_fn),
+            }
+            run_dir, _ = init_run(
+                cfg, "r-swap-active", [RepoSpec("repo", repo)], "Active swap",
+                explicit_reviewers=["astra", "sol"],
+                no_sandbox=True, adapter_lookup=adapters.__getitem__, now_fn=clock,
+            )
+            run_round(run_dir, cfg, adapter_lookup=adapters.__getitem__, now_fn=clock)
+            ledger = load_ledger(run_dir)
+            by_key = {f.found_by[0].key: f.ledger_id for f in ledger.findings}
+            merge_findings(run_dir, by_key["s-2"], by_key["a-1"], reason="dup", now_fn=clock)
+            for fid in (by_key["a-1"], by_key["s-1"]):
+                triage_finding(run_dir, fid, "fixed", note="fixed", now_fn=clock)
+
+            cfg_two = _make_cfg(
+                root / "state",
+                reviewers=cfg.reviewers,
+                policy=PolicyConfig(min_families=2),
+            )
+            with self.assertRaises(ProtocolError):
+                substitute_reviewer(
+                    run_dir, cfg_two, "sol", "sonnet", adapter_lookup=adapters.__getitem__, now_fn=clock
+                )
+            ledger = substitute_reviewer(
+                run_dir, cfg_two, "sol", "sonnet", allow_active=True, adapter_lookup=adapters.__getitem__, now_fn=clock
+            )
+            self.assertEqual(ledger.reviewers["sol"].status, "substituted")
+            self.assertEqual(ledger.reviewers["sonnet"].status, "active")
+            self.assertEqual(ledger.get_finding(by_key["s-1"]).replacement_verifier, "astra")
+            self.assertEqual(ledger.get_finding(by_key["a-1"]).replacement_verifier, "sonnet")
+            with self.assertRaises(ProtocolError):
+                substitute_reviewer(
+                    run_dir, cfg_two, "sol", "sonnet", allow_active=True, adapter_lookup=adapters.__getitem__, now_fn=clock
+                )
+
+            outcome = run_round(run_dir, cfg_two, adapter_lookup=adapters.__getitem__, now_fn=clock)
+            self.assertEqual(outcome.status, "converged")
+            self.assertEqual(astra_reqs, [(1, None), (2, "s-astra-1")])
+            self.assertEqual(len(sonnet_reqs), 1)
+            self.assertEqual(sonnet_reqs[0][:2], (2, None))
+            self.assertIn("# Initial Review & Round 2 Verification", sonnet_reqs[0][2])
+            self.assertIn("BASE.diff", sonnet_reqs[0][2])
+
 
 if __name__ == "__main__":
     unittest.main()

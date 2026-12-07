@@ -744,20 +744,28 @@ def substitute_reviewer(
     old_reviewer: str,
     new_reviewer: str,
     *,
+    allow_active: bool = False,
     adapter_lookup: Callable[[str], HarnessAdapter] = get_adapter,
     now_fn: Callable[[], str] = default_now_iso,
 ) -> RunLedger:
-    """Replace a quota-paused/dropped reviewer with an explicitly approved substitute (astra-34, astra-51)."""
+    """Replace a paused/dropped (or explicitly allow_active) reviewer with an approved substitute (astra-34, astra-51)."""
     with run_lock(run_dir):
         ledger = load_ledger(run_dir)
         _assert_not_in_progress(ledger)
         if old_reviewer not in ledger.reviewers:
             raise ProtocolError(f"Reviewer {old_reviewer!r} is not part of run {ledger.run_id}.")
         old_state = ledger.reviewers[old_reviewer]
-        if old_state.status not in ("quota_paused", "dropped_quota", "shed_allowance"):
+        if old_state.status == "substituted":
+            raise ProtocolError(f"Cannot substitute reviewer {old_reviewer!r}: it was already substituted.")
+        allowed_statuses = (
+            ("active", "quota_paused", "dropped_quota", "dropped_user", "shed_allowance")
+            if allow_active
+            else ("quota_paused", "dropped_quota", "shed_allowance")
+        )
+        if old_state.status not in allowed_statuses:
             raise ProtocolError(
                 f"Cannot substitute reviewer {old_reviewer!r} with status={old_state.status!r} "
-                "(only quota_paused, dropped_quota, or shed_allowance reviewers may be substituted)."
+                "(only quota_paused, dropped_quota, or shed_allowance reviewers may be substituted without --allow-active)."
             )
         if new_reviewer in ledger.reviewers:
             raise ProtocolError(f"Reviewer {new_reviewer!r} is already in run {ledger.run_id}.")
@@ -786,6 +794,8 @@ def substitute_reviewer(
         )
 
         old_state.status = "substituted"
+        if not old_state.initial_review_completed:
+            old_state.session_id = None
         ledger.reviewers[new_reviewer] = ReviewerRuntimeState(
             config=new_rc,
             status="active",
@@ -1313,9 +1323,15 @@ def _build_followup_message(
     obligations: dict[str, tuple[str, set[str]]],
     recipient_current_visibility: frozenset[str],
     cold_restart: bool = False,
+    joining_mid_run: bool = False,
 ) -> str:
     lines: list[str] = []
-    if cold_restart:
+    if joining_mid_run:
+        lines.extend([
+            f"# Initial Review & Round {round_num} Verification (Run `{ledger.run_id}`)",
+            f"You are joining this review at Round {round_num}. First read `{inputs_mount}/BRIEF.md`, `{inputs_mount}/BASE.diff`, and `{inputs_mount}/ROUND.diff`, and inspect the relevant files in the snapshot tree.",
+        ])
+    elif cold_restart:
         lines.extend([
             f"# Cold Restart — Round {round_num} (Run `{ledger.run_id}`)",
             f"Your previous session is unavailable. First read `{inputs_mount}/BRIEF.md`, `{inputs_mount}/BASE.diff`, and `{inputs_mount}/ROUND.diff`.",
@@ -1455,7 +1471,13 @@ def _build_followup_message(
         "## Instructions",
         "- Submit AT MOST ONE response per `ledger_id`, and ONLY for IDs listed above (plus optional `second` on another reviewer's open `rejected` finding).",
         "- Every response must include a concrete, non-empty `argument`.",
-        "- Report any new findings (especially regressions introduced in `ROUND.diff`).",
+        *(
+            [
+                "- Perform a thorough independent review of `BASE.diff` and the snapshot tree for any missed issues (not only `ROUND.diff`), and verify all findings assigned to you above.",
+            ]
+            if joining_mid_run
+            else ["- Report any new findings (especially regressions introduced in `ROUND.diff`)."]
+        ),
         "- Return ONLY valid JSON matching the schema.",
     ])
     return "\n".join(lines) + "\n"
@@ -1561,7 +1583,15 @@ def _run_single_reviewer_round(
         session_id = None
     elif not rstate.session_id or not rstate.initial_review_completed:
         prompt = _build_followup_message(
-            ledger, rc, round_num, inputs_mount, docs_mount, obligations, recipient_current_visibility, cold_restart=True
+            ledger,
+            rc,
+            round_num,
+            inputs_mount,
+            docs_mount,
+            obligations,
+            recipient_current_visibility,
+            cold_restart=True,
+            joining_mid_run=not rstate.initial_review_completed,
         )
         session_id = None
     else:
@@ -1587,8 +1617,8 @@ def _run_single_reviewer_round(
             docs_host_dir=snap.docs_dir,
             state_host_dir=state_dir,
             raw_log_path=log,
-            proxy_log_path=proxy_log,
             prompt_filename=prompt_fname,
+            proxy_log_path=proxy_log,
             session_id=sid,
             timeout_s=config.policy.timeout_seconds,
             allow_no_sandbox=no_sb,
@@ -1608,7 +1638,15 @@ def _run_single_reviewer_round(
 
     if round_num > 1 and session_id and res.resume_failed and not res.quota_exhausted:
         cold_prompt = _build_followup_message(
-            ledger, rc, round_num, inputs_mount, docs_mount, obligations, recipient_current_visibility, cold_restart=True
+            ledger,
+            rc,
+            round_num,
+            inputs_mount,
+            docs_mount,
+            obligations,
+            recipient_current_visibility,
+            cold_restart=True,
+            joining_mid_run=not rstate.initial_review_completed,
         )
         res = _invoke(cold_prompt, None, suffix="_cold")
 

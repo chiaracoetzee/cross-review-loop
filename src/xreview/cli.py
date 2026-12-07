@@ -167,10 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mrg.add_argument("--reason", default="", help="Reason for merging")
 
     # substitute
-    p_sub = sub.add_parser("substitute", help="Replace a quota-paused/dropped reviewer with an approved substitute")
+    p_sub = sub.add_parser("substitute", help="Replace a paused/dropped (or --allow-active) reviewer with an approved substitute")
     p_sub.add_argument("run_id")
     p_sub.add_argument("old_reviewer")
     p_sub.add_argument("--with", required=True, dest="new_reviewer", help="Name of enabled substitute reviewer")
+    p_sub.add_argument("--allow-active", action="store_true", help="Allow substituting a currently active reviewer")
 
     # drop
     p_drop = sub.add_parser(
@@ -470,7 +471,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "substitute":
-            ledger = substitute_reviewer(run_dir, config, args.old_reviewer, args.new_reviewer)
+            ledger = substitute_reviewer(
+                run_dir,
+                config,
+                args.old_reviewer,
+                args.new_reviewer,
+                allow_active=args.allow_active,
+            )
             print(f"Substituted {args.old_reviewer} -> {args.new_reviewer} in run {ledger.run_id}")
             return 0
 
